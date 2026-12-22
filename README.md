@@ -9,6 +9,22 @@ final review, reports, and recorded activity.
 > does not connect to government systems, and must not be used to process real
 > applications. Seed and fixture records are synthetic.
 
+## Live deployment
+
+**Production app:** [https://janaseva-ai-mu.vercel.app](https://janaseva-ai-mu.vercel.app)
+
+The app is deployed on Vercel as three services: a Next.js frontend, a NestJS
+REST API, and a private FastAPI AI service. The production database is hosted
+on Neon and contains synthetic demo data; private document uploads use Vercel
+Blob. The Vercel project uses Node.js 24.x for the backend. The live
+Groq-powered Kannada/English analysis flow has been confirmed working.
+
+The AI provider is **Groq** (not xAI's Grok); the configured model is
+`qwen/qwen3.8-27b`. API keys and service credentials are configured as server
+environment variables and are not stored in this repository. See
+[Deployment configuration](#vercel-multi-service-deployment-configuration)
+for the service routing and environment setup.
+
 ## What problem does it demonstrate?
 
 Paper files, repeated document requests, disconnected field reports, and
@@ -34,7 +50,7 @@ citizen-facing application portal or application-submission flow**.
 | Final Review                   | Calculates blockers and supports `APPROVE`, `REJECT`, and `RETURN_FOR_CORRECTION` for authorized officers/admins. Decision and status update are written in one Prisma transaction. A live database decision has not been independently verified in this audit. |
 | Reports and analytics          | Database-backed filters, paged application rows, aggregates, submission trend, and CSV export. Overdue count is not calculated.                                                                                                                                 |
 | History                        | Combines persisted document, field, and decision activities with a submission entry derived from the application record. CSV export is available.                                                                                                               |
-| AI application analysis        | Real Groq-backed structured analysis is implemented through NestJS and FastAPI. A synthetic English/Kannada flow was previously exercised through the provider, API layers, and browser; see [AI analysis](#ai-application-analysis).                           |
+| AI application analysis        | Groq-backed structured analysis runs through NestJS and FastAPI. The deployed Kannada/English flow has been confirmed working; see [AI analysis](#ai-application-analysis).                                                                                   |
 | Language                       | Kannada is the default; English is supported. Preference is saved in browser local storage and a cookie.                                                                                                                                                        |
 | Notifications                  | No notification delivery feature is implemented.                                                                                                                                                                                                                |
 
@@ -97,7 +113,7 @@ confirmed before any real-world use.
 flowchart LR
   Browser[Officer browser<br/>Next.js :3001] -->|REST /api, officer auth| Nest[NestJS :3002]
   Nest -->|Prisma| DB[(PostgreSQL :5432)]
-  Nest -->|private file I/O| Storage[Local private document directory]
+  Nest -->|private document storage| Storage[Local disk in development<br/>Private Vercel Blob in deployment]
   Nest -->|internal token, HTTP| FastAPI[FastAPI :8000]
   FastAPI -->|Groq SDK, chat completions| Groq[Groq API<br/>qwen/qwen3.8-27b]
 ```
@@ -129,10 +145,9 @@ docker-compose.yml
 README.md
 ```
 
-The checked-out Git index currently contains staged files but the `main` branch
-has no commit yet. Review `qa-output/` before publishing; the screenshots and
-CSV exports are generated artifacts and may contain synthetic application
-details.
+The `main` branch is connected to the Vercel project. Keep generated QA
+screenshots and CSV exports out of commits unless they have been reviewed for
+synthetic data and publication suitability.
 
 ## Local prerequisites
 
@@ -352,12 +367,13 @@ findings and make the final decision. AI cannot approve, reject, return, or
 modify an application. Uploaded document bytes are not sent to Groq.
 
 **Recorded live test evidence:** a synthetic Kannada analysis was successfully
-validated through the direct provider request, authenticated FastAPI endpoint,
-authenticated NestJS endpoint, and the browser Analyze action. The response
-contained the expected summary, missing-information, inconsistency, document,
-field, suggested-question, officer-attention, and disclaimer fields. This is
-not a test with real applicant data. Automated Python tests mock provider
-responses and do not consume Groq quota.
+validated locally through the provider, authenticated FastAPI endpoint,
+authenticated NestJS endpoint, and browser Analyze action. The deployed
+Groq-powered analysis flow has also been confirmed working. The response
+contains the expected summary, missing-information, inconsistency, document,
+field, suggested-question, officer-attention, and disclaimer fields. No real
+applicant data was used. Automated Python tests mock provider responses and do
+not consume Groq quota.
 
 The separate `/api/field-verification/assist` route is deterministic
 demonstration guidance, not Groq analysis.
@@ -477,10 +493,9 @@ testing uses an existing synthetic application.
 - Final Review is implemented and tested with mocked Prisma, but a live
   PostgreSQL decision transaction has not been demonstrated as part of this
   audit. Confirm the exact policy for discrepancy/unavailable field outcomes.
-- Local filesystem storage only; no durable object storage, malware scanning,
-  retention policy, or cleanup for orphaned files.
-- No PostgreSQL backup/restore runbook, production monitoring/alerting,
-  CI/CD pipeline, or verified Vercel deployment.
+- No malware scanning, retention policy, or cleanup for orphaned uploaded
+  files.
+- No PostgreSQL backup/restore runbook or production monitoring/alerting.
 - Reports do not calculate overdue applications; some dimensions require data
   not currently present in the schema.
 - No notification delivery is implemented.
@@ -494,6 +509,23 @@ testing uses an existing synthetic application.
   one claim not supported by current source code.
 
 ## Vercel multi-service deployment configuration
+
+The production deployment is live at
+[https://janaseva-ai-mu.vercel.app](https://janaseva-ai-mu.vercel.app).
+It is connected to `MANASVI011/Janaseva-AI` on GitHub and deployed from the
+`main` branch. Vercel reports the production deployment as Ready.
+
+Deployment setup:
+
+- Linked the GitHub repository to the Vercel `janaseva-ai` project and set its
+  Node.js runtime to 24.x for the backend.
+- Provisioned the Neon Marketplace PostgreSQL resource and migrated and seeded
+  a separate synthetic-only demo database.
+- Connected private Vercel Blob storage for document uploads.
+- Configured the Groq API key, model, internal AI-service token, and other
+  required runtime secrets in Vercel's server-side environment settings. Secret
+  values are intentionally not recorded here or committed to Git.
+- Confirmed the live Groq-powered analysis flow works in Kannada and English.
 
 The root `vercel.json` configures three independently built Vercel services:
 `frontend` (Next.js), `backend` (NestJS), and `ai-service` (FastAPI). Public
@@ -515,17 +547,12 @@ configure the environment variables below, and run:
 vercel dev
 ```
 
-For a **public synthetic recruiter demo**, create a new Neon project and use two
-different databases within it: an empty database for `DATABASE_URL` and the
-synthetic-only database for `DEMO_DATABASE_URL`. This satisfies the backend's
-guard against pointing public demo authentication at the normal application
-database. Apply migrations to the demo database using its direct connection as
-`DATABASE_URL_UNPOOLED`, then run `prisma:seed` against that same database.
-The seed creates the synthetic `demo-authorized-officer` identity used by the
-production demo mode. The optional
-`backend/prisma/fixtures/final-review-demo.sql` adds the synthetic Final Review
-workflow; its document entries are metadata only and have no uploaded file
-contents.
+The deployed project uses a Neon Marketplace PostgreSQL resource. The demo
+application is configured to use a separate, migrated database containing
+synthetic records only; its setup included the standard seed and the optional
+`backend/prisma/fixtures/final-review-demo.sql` Final Review fixture. The
+fixture's document entries are metadata only and have no uploaded file
+contents. Keep demo data separate from any real or sensitive records.
 
 Connect a **private** Vercel Blob store to the Vercel project and enable
 **Add a read-write token env var to this connection**. Vercel then provides
@@ -549,13 +576,13 @@ it manually. Frontend API calls use same-origin `/api` paths. No secret belongs
 in a `NEXT_PUBLIC_*` variable or in Git. Enter secrets directly in Vercel's
 environment-variable settings; do not copy them into the frontend.
 
-The repo has not yet been deployed or validated on Vercel. A recruiter demo
-must use synthetic records only: this application does not provide production
-identity/record-level authorization or malware scanning. The private Blob
-integration makes document storage durable but does not make the app suitable
-for real applicant records. Confirm the selected Vercel plan supports the
-configured AI request timeouts (the functions are set to 50 and 60 seconds).
-Before any sensitive-data production deployment:
+The Vercel deployment is configured with the required database, private Blob,
+Groq, and internal-service environment variables. Secret values must remain in
+Vercel's environment settings and must never be copied into Git or frontend
+variables. A recruiter demo must use synthetic records only: this application
+does not provide production identity/record-level authorization or malware
+scanning. Private Blob storage does not make the app suitable for real
+applicant records. Before any sensitive-data production deployment:
 
 1. Configure HTTPS, CORS, a managed database network connection, and the
    correct frontend/API origins.
