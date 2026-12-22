@@ -1,21 +1,30 @@
 import { BadRequestException } from '@nestjs/common';
+import { del, get } from '@vercel/blob';
 import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DocumentStorageService } from './document-storage.service.js';
+
+vi.mock('@vercel/blob', () => ({
+  del: vi.fn(),
+  get: vi.fn(),
+}));
 
 describe('DocumentStorageService', () => {
   let directory: string;
 
   afterEach(async () => {
     if (directory) await rm(directory, { recursive: true, force: true });
+    vi.unstubAllEnvs();
+    vi.clearAllMocks();
   });
 
-  async function createStorage() {
+  async function createStorage(provider: 'local' | 'vercel_blob' = 'local') {
     directory = await mkdtemp(join(tmpdir(), 'janaseva-documents-'));
     return new DocumentStorageService({
-      get: () => directory,
+      get: (key: string) =>
+        key === 'DOCUMENT_STORAGE_PROVIDER' ? provider : directory,
     } as never);
   }
 
@@ -92,5 +101,35 @@ describe('DocumentStorageService', () => {
     expect((await stat(join(directory, storageKey))).mode & 0o777).toBe(0o600);
     await expect(storage.read('../secret.pdf')).rejects.toThrow();
     await storage.remove(storageKey);
+  });
+
+  it('reads and removes only validated keys from the private Blob store', async () => {
+    const storage = await createStorage('vercel_blob');
+    const storageKey = 'documents/550e8400-e29b-41d4-a716-446655440000.pdf';
+    const bytes = Buffer.from('%PDF-synthetic sample');
+    vi.stubEnv('BLOB_READ_WRITE_TOKEN', 'synthetic-test-token');
+    vi.mocked(get).mockResolvedValue({
+      statusCode: 200,
+      stream: new Response(bytes).body as ReadableStream<Uint8Array>,
+      headers: new Headers(),
+      blob: {
+        url: 'https://private.blob.vercel-storage.com/document.pdf',
+        downloadUrl: 'https://private.blob.vercel-storage.com/document.pdf',
+        pathname: storageKey,
+        contentDisposition: 'attachment',
+        cacheControl: 'private, max-age=0',
+        uploadedAt: new Date(),
+        etag: 'synthetic-etag',
+        contentType: 'application/pdf',
+        size: bytes.length,
+      },
+    });
+
+    await expect(storage.read(storageKey)).resolves.toEqual(bytes);
+    await storage.remove(storageKey);
+    expect(get).toHaveBeenCalledWith(storageKey, { access: 'private' });
+    expect(del).toHaveBeenCalledWith(storageKey);
+    await expect(storage.read('../secret.pdf')).rejects.toThrow();
+    expect(get).toHaveBeenCalledTimes(1);
   });
 });

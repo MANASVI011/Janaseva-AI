@@ -2,11 +2,13 @@ import {
   BadRequestException,
   Body,
   Controller,
+  Delete,
   Get,
   Param,
   Patch,
   Post,
   Query,
+  Req,
   Res,
   StreamableFile,
   UploadedFile,
@@ -14,7 +16,8 @@ import {
   UseInterceptors,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
-import type { Response } from 'express';
+import { handleUpload, type HandleUploadBody } from '@vercel/blob/client';
+import type { Request, Response } from 'express';
 import { memoryStorage } from 'multer';
 import {
   CurrentOfficer,
@@ -24,7 +27,10 @@ import {
   type OfficerIdentity,
 } from '../auth/officer-auth.js';
 import { OfficerRole } from '../generated/prisma/enums.js';
-import { MAX_DOCUMENT_BYTES } from './document-storage.service.js';
+import {
+  ALLOWED_DOCUMENT_TYPES,
+  MAX_DOCUMENT_BYTES,
+} from './document-storage.service.js';
 import { DocumentsService } from './documents.service.js';
 
 const allOfficerRoles = [
@@ -80,6 +86,57 @@ export class DocumentsController {
     @CurrentOfficer() officer: OfficerIdentity,
   ) {
     return this.documents.upload(applicationId, file, fields, officer);
+  }
+
+  @Post('applications/:applicationId/documents/upload-token')
+  @OfficerRoles(...documentReviewRoles, OfficerRole.VA_RI)
+  async uploadToken(
+    @Param('applicationId') applicationId: string,
+    @Body() body: HandleUploadBody,
+    @Req() request: Request,
+    @CurrentOfficer() officer: OfficerIdentity,
+  ) {
+    this.documents.assertBlobStorageConfigured();
+    return handleUpload({
+      body,
+      request,
+      onBeforeGenerateToken: async (pathname, clientPayload) => {
+        await this.documents.authorizeBlobUpload(
+          applicationId,
+          pathname,
+          clientPayload,
+        );
+        return {
+          allowedContentTypes: Object.keys(ALLOWED_DOCUMENT_TYPES),
+          maximumSizeInBytes: MAX_DOCUMENT_BYTES,
+          addRandomSuffix: false,
+          allowOverwrite: false,
+          tokenPayload: JSON.stringify({
+            applicationId,
+            officerId: officer.id,
+          }),
+        };
+      },
+    });
+  }
+
+  @Post('applications/:applicationId/documents/complete')
+  @OfficerRoles(...documentReviewRoles, OfficerRole.VA_RI)
+  completeBlobUpload(
+    @Param('applicationId') applicationId: string,
+    @Body() body: Record<string, unknown>,
+    @CurrentOfficer() officer: OfficerIdentity,
+  ) {
+    return this.documents.completeBlobUpload(applicationId, body, officer);
+  }
+
+  @Delete('applications/:applicationId/documents/pending-upload')
+  @OfficerRoles(...documentReviewRoles, OfficerRole.VA_RI)
+  discardPendingBlobUpload(
+    @Param('applicationId') applicationId: string,
+    @Query('pathname') pathname: string,
+  ) {
+    return this.documents.discardPendingBlobUpload(applicationId, pathname);
   }
 
   @Post('applications/:applicationId/request-missing-documents')

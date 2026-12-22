@@ -3,7 +3,10 @@ import {
   Injectable,
   InternalServerErrorException,
   Logger,
+  NotFoundException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
+import { del, get } from '@vercel/blob';
 import { ConfigService } from '@nestjs/config';
 import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, resolve } from 'node:path';
@@ -22,14 +25,34 @@ export type AcceptedMimeType = keyof typeof ALLOWED_DOCUMENT_TYPES;
 export class DocumentStorageService {
   private readonly logger = new Logger(DocumentStorageService.name);
   private readonly root: string;
+  private readonly provider: 'local' | 'vercel_blob';
 
   constructor(config: ConfigService) {
+    const provider = config.get<string>('DOCUMENT_STORAGE_PROVIDER') ?? 'local';
+    if (provider !== 'local' && provider !== 'vercel_blob') {
+      throw new Error(
+        'DOCUMENT_STORAGE_PROVIDER must be local or vercel_blob.',
+      );
+    }
+    this.provider = provider;
     const configured =
       config.get<string>('DOCUMENT_STORAGE_PATH') ??
       resolve(process.cwd(), '.private-documents');
     this.root = isAbsolute(configured)
       ? configured
       : resolve(process.cwd(), configured);
+  }
+
+  get usesVercelBlob() {
+    return this.provider === 'vercel_blob';
+  }
+
+  assertVercelBlobConfigured() {
+    if (!this.usesVercelBlob || !process.env.BLOB_READ_WRITE_TOKEN) {
+      throw new ServiceUnavailableException(
+        'Private document storage is not configured.',
+      );
+    }
   }
 
   validateFile(file: {
@@ -72,6 +95,16 @@ export class DocumentStorageService {
   }
 
   async save(data: Buffer, mimeType: AcceptedMimeType): Promise<string> {
+    if (this.usesVercelBlob) {
+      throw new ServiceUnavailableException(
+        'Use direct upload for private document storage.',
+      );
+    }
+    if (process.env.NODE_ENV === 'production') {
+      throw new ServiceUnavailableException(
+        'Persistent private document storage is not configured.',
+      );
+    }
     const extension = ALLOWED_DOCUMENT_TYPES[mimeType].extension;
     const storageKey = `${randomUUID()}.${extension}`;
     const path = resolve(this.root, storageKey);
@@ -95,10 +128,25 @@ export class DocumentStorageService {
   }
 
   async read(storageKey: string): Promise<Buffer> {
+    if (this.usesVercelBlob) {
+      this.assertVercelBlobConfigured();
+      const blob = await get(this.validateBlobPath(storageKey), {
+        access: 'private',
+      });
+      if (!blob || blob.statusCode !== 200) {
+        throw new NotFoundException('The stored document was not found.');
+      }
+      return Buffer.from(await new Response(blob.stream).arrayBuffer());
+    }
     return readFile(this.pathFor(storageKey));
   }
 
   async remove(storageKey: string): Promise<void> {
+    if (this.usesVercelBlob) {
+      this.assertVercelBlobConfigured();
+      await del(this.validateBlobPath(storageKey));
+      return;
+    }
     try {
       await rm(this.pathFor(storageKey), { force: true });
     } catch (error) {
@@ -108,6 +156,22 @@ export class DocumentStorageService {
         { cause: error },
       );
     }
+  }
+
+  validateBlobPath(storageKey: string): string {
+    if (!/^documents\/[0-9a-f-]{36}\.(pdf|jpg|png)$/.test(storageKey)) {
+      throw new InternalServerErrorException(
+        'The private document storage key is invalid.',
+      );
+    }
+    return storageKey;
+  }
+
+  validateBlobUploadPath(storageKey: string): string {
+    if (!/^documents\/[0-9a-f-]{36}\.(pdf|jpg|png)$/.test(storageKey)) {
+      throw new BadRequestException('The uploaded document path is invalid.');
+    }
+    return storageKey;
   }
 
   private pathFor(storageKey: string): string {

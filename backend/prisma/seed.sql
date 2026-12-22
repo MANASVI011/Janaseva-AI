@@ -4,6 +4,14 @@ VALUES ('demo-caseworker', 'Manasvi Gowda', 'CASEWORKER')
 ON CONFLICT ("id") DO NOTHING;
 
 INSERT INTO "User" ("id", "name", "role")
+VALUES (
+  'demo-authorized-officer',
+  'Synthetic Demonstration Authorized Officer',
+  'AUTHORIZED_OFFICER'
+)
+ON CONFLICT ("id") DO NOTHING;
+
+INSERT INTO "User" ("id", "name", "role")
 VALUES
   ('demo-va-ri-sagara', 'Synthetic Demonstration VA / RI 01', 'VA_RI'),
   ('demo-va-ri-bengaluru', 'Synthetic Demonstration VA / RI 02', 'VA_RI'),

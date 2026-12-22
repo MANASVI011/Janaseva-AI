@@ -162,9 +162,12 @@ templates use placeholders. The root `.gitignore` ignores `.env` files.
 | `DEMO_DATABASE_URL`                                 | NestJS             | Pooled runtime URL for a separate, pre-migrated database containing synthetic demo data only.            |
 | `DOCUMENT_VERIFICATION_DEMO_AUTH_ENABLED`           | NestJS             | Local demo-header auth control. Must be disabled in production.                                          |
 | `DOCUMENT_STORAGE_PATH`                             | NestJS             | Private local document directory; defaults to `.private-documents` under the backend working directory.  |
+| `DOCUMENT_STORAGE_PROVIDER`                         | NestJS             | Set to `vercel_blob` when using a private Vercel Blob store; local development defaults to disk.          |
+| `BLOB_READ_WRITE_TOKEN`                              | NestJS             | Secret read-write token; enable its environment-variable option when connecting the private Blob store.   |
 | `NEXT_PUBLIC_API_BASE_URL`                          | Next.js            | Optional local Next.js proxy destination; browser requests use same-origin `/api` paths.                 |
 | `NEXT_PUBLIC_DEMO_MODE`                             | Next.js            | Defaults to the clearly labeled public demo session; set `false` to use officer login. |
 | `NEXT_PUBLIC_DOCUMENT_VERIFICATION_DEMO_AUTH`       | Next.js            | Enables the development demo header; set to `false` when using a token.                                  |
+| `NEXT_PUBLIC_DOCUMENT_STORAGE_PROVIDER`              | Next.js            | Set to `vercel_blob` to upload directly to the configured private Blob store.                            |
 | `AI_PROVIDER`                                       | FastAPI            | Active provider; currently `groq`.                                                                       |
 | `GROQ_API_KEY`                                      | FastAPI            | Secret Groq API key. Keep server-side only.                                                              |
 | `GROQ_MODEL`                                        | FastAPI            | Current model is `qwen/qwen3.8-27b`.                                                                     |
@@ -486,10 +489,9 @@ testing uses an existing synthetic application.
 - pgvector is not configured or used.
 - `docs/README.md` contains older statements that conflict with the current
   Groq and Final Review implementation; treat it as stale until reconciled.
-- The repository currently has no Git commits. Review staged `qa-output/`
-  screenshots/CSV exports for synthetic data and suitability before creating
-  a public commit. The current QA report contains at least one claim not
-  supported by current source code.
+- Review any generated QA screenshots or CSV exports for synthetic data and
+  suitability before publishing them. The current QA report contains at least
+  one claim not supported by current source code.
 
 ## Vercel multi-service deployment configuration
 
@@ -513,26 +515,47 @@ configure the environment variables below, and run:
 vercel dev
 ```
 
-For Vercel, configure `DATABASE_URL`, `AI_SERVICE_TOKEN`,
-`DOCUMENT_VERIFICATION_JWT_SECRET`, `DOCUMENT_VERIFICATION_JWT_ISSUER`,
-`DOCUMENT_VERIFICATION_DEMO_AUTH_ENABLED=false`, and the AI service's
-`GROQ_API_KEY` (plus optional `GROQ_MODEL` and `GROQ_API_BASE_URL`) in the
-appropriate service environments. `AI_SERVICE_URL` is injected by the
-backend-to-AI service binding; do not set it manually. The database must be a
-reachable managed PostgreSQL instance; Docker Compose is for local PostgreSQL
-only. Keep demo seed and fixture data out of production. Frontend API calls
-use same-origin `/api` paths, and no secret belongs in a `NEXT_PUBLIC_*`
-variable.
+For a **public synthetic recruiter demo**, create a new Neon project and use two
+different databases within it: an empty database for `DATABASE_URL` and the
+synthetic-only database for `DEMO_DATABASE_URL`. This satisfies the backend's
+guard against pointing public demo authentication at the normal application
+database. Apply migrations to the demo database using its direct connection as
+`DATABASE_URL_UNPOOLED`, then run `prisma:seed` against that same database.
+The seed creates the synthetic `demo-authorized-officer` identity used by the
+production demo mode. The optional
+`backend/prisma/fixtures/final-review-demo.sql` adds the synthetic Final Review
+workflow; its document entries are metadata only and have no uploaded file
+contents.
 
-**The repository is configured for Vercel, but deployment has not been
-performed or validated on Vercel. It is not production-ready.** In particular,
-document bytes currently use local filesystem storage, which is not durable
-across Vercel Function instances. The application allows files up to 10 MB;
-confirm Vercel's request-body limits for the selected runtime/plan before
-enabling uploads. Do not enable production document uploads until storage is
-moved to private durable object storage and the upload path is designed for
-the platform limits. Also confirm the selected Vercel plan's function-duration
-limits support the configured AI request timeouts. Before production:
+Connect a **private** Vercel Blob store to the Vercel project and enable
+**Add a read-write token env var to this connection**. Vercel then provides
+`BLOB_READ_WRITE_TOKEN`, which the authenticated browser-upload route requires.
+Set `DOCUMENT_STORAGE_PROVIDER=vercel_blob` for NestJS and
+`NEXT_PUBLIC_DOCUMENT_STORAGE_PROVIDER=vercel_blob` for Next.js. The frontend
+uploads bytes directly to Blob using a short-lived token issued by the
+authenticated NestJS API. The API validates the uploaded file signature and
+metadata before storing its reference, and serves previews only through
+authenticated API requests. Never use a public Blob store for applicant
+documents.
+
+Set `DEMO_MODE=true` and `NEXT_PUBLIC_DEMO_MODE=true` for the public synthetic
+demo. Also configure `DATABASE_URL`, `DEMO_DATABASE_URL`,
+`DATABASE_URL_UNPOOLED`, `AUTH_JWT_SECRET` (at least 32 random bytes),
+`AUTH_JWT_ISSUER`, `AI_SERVICE_TOKEN` (the same secret in NestJS and FastAPI),
+`GROQ_API_KEY`, `AI_PROVIDER=groq`, and optional `GROQ_MODEL` and
+`GROQ_API_BASE_URL` in the appropriate server environments.
+`AI_SERVICE_URL` is injected by the backend-to-AI service binding; do not set
+it manually. Frontend API calls use same-origin `/api` paths. No secret belongs
+in a `NEXT_PUBLIC_*` variable or in Git. Enter secrets directly in Vercel's
+environment-variable settings; do not copy them into the frontend.
+
+The repo has not yet been deployed or validated on Vercel. A recruiter demo
+must use synthetic records only: this application does not provide production
+identity/record-level authorization or malware scanning. The private Blob
+integration makes document storage durable but does not make the app suitable
+for real applicant records. Confirm the selected Vercel plan supports the
+configured AI request timeouts (the functions are set to 50 and 60 seconds).
+Before any sensitive-data production deployment:
 
 1. Configure HTTPS, CORS, a managed database network connection, and the
    correct frontend/API origins.

@@ -4,6 +4,7 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
+import { ALLOWED_DOCUMENT_TYPES } from './document-storage.service.js';
 import { createHash } from 'node:crypto';
 import {
   ApplicationPriority,
@@ -425,31 +426,38 @@ export class DocumentsService {
     file: UploadedDocument | undefined,
     fields: Record<string, unknown>,
     officer: Officer,
+    existingStorageKey?: string,
   ) {
-    if (!file)
-      throw new BadRequestException('Select a document file to upload.');
-    const mimeType = this.storage.validateFile(file);
-    const docCategory = category(fields.category);
-    const label = labelFor(docCategory, fields.label);
-    const application = await this.prisma.application.findUnique({
-      where: { id: applicationId },
-    });
-    if (!application) throw new NotFoundException('Application not found.');
-
-    const existing = await this.prisma.applicationDocument.findFirst({
-      where: { applicationId, category: docCategory, label },
-      include: { versions: { orderBy: { version: 'desc' }, take: 1 } },
-    });
-    const originalFilename = safeFilename(file.originalname);
-    const requirement = await this.prisma.documentRequirement.findFirst({
-      where: {
-        serviceType: application.serviceType,
-        category: docCategory,
-        label,
-      },
-    });
-    const storageKey = await this.storage.save(file.buffer, mimeType);
+    let storageKey = existingStorageKey;
     try {
+      if (!file)
+        throw new BadRequestException('Select a document file to upload.');
+      const mimeType = this.storage.validateFile(file);
+      const docCategory = category(fields.category);
+      const label = labelFor(docCategory, fields.label);
+      const application = await this.prisma.application.findUnique({
+        where: { id: applicationId },
+      });
+      if (!application) throw new NotFoundException('Application not found.');
+
+      const existing = await this.prisma.applicationDocument.findFirst({
+        where: { applicationId, category: docCategory, label },
+        include: { versions: { orderBy: { version: 'desc' }, take: 1 } },
+      });
+      const originalFilename = safeFilename(file.originalname);
+      const requirement = await this.prisma.documentRequirement.findFirst({
+        where: {
+          serviceType: application.serviceType,
+          category: docCategory,
+          label,
+        },
+      });
+      const persistedStorageKey =
+        storageKey ?? (await this.storage.save(file.buffer, mimeType));
+      storageKey = persistedStorageKey;
+      if (existingStorageKey) {
+        this.storage.validateBlobPath(existingStorageKey);
+      }
       const result = await this.prisma.$transaction(async (tx) => {
         const document = existing
           ? await tx.applicationDocument.update({
@@ -471,7 +479,7 @@ export class DocumentsService {
             documentId: document.id,
             version: (previousVersion?.version ?? 0) + 1,
             originalFilename,
-            storageKey,
+            storageKey: persistedStorageKey,
             mimeType,
             sizeBytes: file.size,
             sha256: createHash('sha256').update(file.buffer).digest('hex'),
@@ -501,9 +509,124 @@ export class DocumentsService {
       });
       return result;
     } catch (error) {
-      await this.storage.remove(storageKey);
+      if (storageKey) await this.storage.remove(storageKey);
       throw error;
     }
+  }
+
+  assertBlobStorageConfigured() {
+    this.storage.assertVercelBlobConfigured();
+  }
+
+  async authorizeBlobUpload(
+    applicationId: string,
+    pathname: string,
+    clientPayload: string | null,
+  ) {
+    this.storage.assertVercelBlobConfigured();
+    this.storage.validateBlobUploadPath(pathname);
+    if (!clientPayload || clientPayload.length > 2048) {
+      throw new BadRequestException('The upload details are invalid.');
+    }
+
+    let payload: unknown;
+    try {
+      payload = JSON.parse(clientPayload);
+    } catch {
+      throw new BadRequestException('The upload details are invalid.');
+    }
+    if (typeof payload !== 'object' || payload === null) {
+      throw new BadRequestException('The upload details are invalid.');
+    }
+    const details = payload as Record<string, unknown>;
+    if (
+      details.applicationId !== applicationId ||
+      typeof details.originalFilename !== 'string' ||
+      typeof details.mimeType !== 'string'
+    ) {
+      throw new BadRequestException('The upload details are invalid.');
+    }
+    const originalFilename = safeFilename(details.originalFilename);
+    const docCategory = category(details.category);
+    labelFor(docCategory, details.label);
+    if (
+      typeof details.mimeType !== 'string' ||
+      !Object.hasOwn(ALLOWED_DOCUMENT_TYPES, details.mimeType)
+    ) {
+      throw new BadRequestException('The uploaded document type is invalid.');
+    }
+    const mimeType = details.mimeType as keyof typeof ALLOWED_DOCUMENT_TYPES;
+    const blobExtension = pathname.split('.').pop();
+    const filenameExtension = originalFilename.split('.').pop()?.toLowerCase();
+    const allowedFilenameExtensions =
+      mimeType === 'image/jpeg'
+        ? ['jpg', 'jpeg']
+        : [ALLOWED_DOCUMENT_TYPES[mimeType].extension];
+    if (
+      blobExtension !== ALLOWED_DOCUMENT_TYPES[mimeType].extension ||
+      !filenameExtension ||
+      !allowedFilenameExtensions.includes(filenameExtension)
+    ) {
+      throw new BadRequestException(
+        'The filename extension does not match the document content.',
+      );
+    }
+
+    const application = await this.prisma.application.findUnique({
+      where: { id: applicationId },
+      select: { id: true },
+    });
+    if (!application) throw new NotFoundException('Application not found.');
+  }
+
+  async completeBlobUpload(
+    applicationId: string,
+    body: Record<string, unknown>,
+    officer: Officer,
+  ) {
+    this.storage.assertVercelBlobConfigured();
+    if (
+      typeof body.pathname !== 'string' ||
+      typeof body.originalFilename !== 'string' ||
+      typeof body.mimeType !== 'string'
+    ) {
+      throw new BadRequestException(
+        'The uploaded document details are invalid.',
+      );
+    }
+    const storageKey = this.storage.validateBlobUploadPath(body.pathname);
+    const buffer = await this.storage.read(storageKey);
+    return this.upload(
+      applicationId,
+      {
+        originalname: body.originalFilename,
+        mimetype: body.mimeType,
+        size: buffer.length,
+        buffer,
+      },
+      { category: body.category, label: body.label },
+      officer,
+      storageKey,
+    );
+  }
+
+  async discardPendingBlobUpload(applicationId: string, pathname: string) {
+    this.storage.assertVercelBlobConfigured();
+    const storageKey = this.storage.validateBlobUploadPath(pathname);
+    const application = await this.prisma.application.findUnique({
+      where: { id: applicationId },
+      select: { id: true },
+    });
+    if (!application) throw new NotFoundException('Application not found.');
+
+    const version = await this.prisma.documentVersion.findUnique({
+      where: { storageKey },
+      select: { id: true },
+    });
+    if (version) return { deleted: false };
+
+    await this.storage.remove(storageKey);
+    return { deleted: true };
   }
 
   async verify(

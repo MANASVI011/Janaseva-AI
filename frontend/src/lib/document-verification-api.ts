@@ -1,4 +1,5 @@
 import { getDemoApiResponse } from "@/lib/demo-api";
+import { upload as uploadToBlob } from "@vercel/blob/client";
 
 export type DocumentStatus =
   | "MISSING"
@@ -397,6 +398,16 @@ export function uploadApplicationDocument(
   label: string,
   onProgress: (progress: number) => void,
 ): Promise<unknown> {
+  if (process.env.NEXT_PUBLIC_DOCUMENT_STORAGE_PROVIDER === "vercel_blob") {
+    return uploadApplicationDocumentToBlob(
+      applicationId,
+      file,
+      category,
+      label,
+      onProgress,
+    );
+  }
+
   const form = new FormData();
   form.set("file", file);
   form.set("category", category);
@@ -455,6 +466,66 @@ export function uploadApplicationDocument(
     );
     xhr.send(form);
   });
+}
+
+async function uploadApplicationDocumentToBlob(
+  applicationId: string,
+  file: File,
+  category: DocumentCategory,
+  label: string,
+  onProgress: (progress: number) => void,
+): Promise<unknown> {
+  const extension = file.name.split(".").pop()?.toLowerCase();
+  if (!extension || !["pdf", "jpg", "jpeg", "png"].includes(extension)) {
+    throw new DocumentApiError("The uploaded filename is invalid.", 400);
+  }
+
+  const pathname = `documents/${crypto.randomUUID()}.${extension === "jpeg" ? "jpg" : extension}`;
+  const applicationPath = encodeURIComponent(applicationId);
+  const blob = await uploadToBlob(pathname, file, {
+    access: "private",
+    handleUploadUrl: `/api/applications/${applicationPath}/documents/upload-token`,
+    clientPayload: JSON.stringify({
+      applicationId,
+      originalFilename: file.name,
+      mimeType: file.type,
+      category,
+      label,
+    }),
+    headers: Object.fromEntries(getOfficerAuthHeaders()),
+    onUploadProgress: ({ percentage }) => onProgress(percentage),
+  });
+
+  try {
+    return await request(
+      `/applications/${applicationPath}/documents/complete`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          pathname: blob.pathname,
+          originalFilename: file.name,
+          mimeType: file.type,
+          category,
+          label,
+        }),
+      },
+      "json",
+      uploadTimeoutMs,
+    );
+  } catch (cause) {
+    try {
+      await request(
+        `/applications/${applicationPath}/documents/pending-upload?pathname=${encodeURIComponent(blob.pathname)}`,
+        { method: "DELETE" },
+      );
+    } catch (cleanupError) {
+      throw new AggregateError(
+        [cause, cleanupError],
+        "The upload failed and temporary document cleanup also failed.",
+      );
+    }
+    throw cause;
+  }
 }
 
 export function verifyDocument(documentId: string, remarks?: string) {
