@@ -299,13 +299,11 @@ def _generate(contents: str, *, structured: bool) -> str:
             response = client.chat.completions.create(**request)
         except APIStatusError as cause:
             provider_error = _provider_error(cause, contents)
-            if not (
-                structured
-                and provider_error.upstream_code == "json_validate_failed"
-            ):
+            if not (structured and provider_error.upstream_code == "json_validate_failed"):
                 if provider_error.upstream_status is not None:
                     logger.warning(
-                        "ai_stage=groq_error upstream_status=%s upstream_code=%s upstream_message=%s",
+                        "ai_stage=groq_error upstream_status=%s upstream_code=%s "
+                        "upstream_message=%s",
                         provider_error.upstream_status,
                         provider_error.upstream_code or "not-provided",
                         provider_error.upstream_message or "not-provided",
